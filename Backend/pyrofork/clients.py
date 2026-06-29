@@ -2,24 +2,20 @@ from asyncio import gather, create_task
 from pyrogram import Client
 from Backend.logger import LOGGER
 from Backend.config import Telegram
-from Backend.pyrofork.bot import multi_clients, work_loads, StreamBot
-from os import environ
+from Backend.pyrofork.bot import multi_clients, work_loads, StreamBot, client_dc_map
+from Backend.helper.settings_manager import SettingsManager
+
+client_tokens: dict[int, str] = {}
+
 
 class TokenParser:
     @staticmethod
-    def parse_from_env():
-        tokens = {
-            c + 1: t
-            for c, (_, t) in enumerate(
-                filter(
-                    lambda n: n[0].startswith("MULTI_TOKEN"), 
-                    sorted(environ.items())
-                )
-            )
-        }
-        return tokens
+    def parse_from_settings() -> dict[int, str]:
+        tokens = SettingsManager.current().multi_tokens
+        return {i + 1: tok.strip() for i, tok in enumerate(tokens) if tok and tok.strip()}
 
-async def start_client(client_id, token):
+
+async def start_client(client_id: int, token: str):
     try:
         LOGGER.info(f"Starting - Bot Client {client_id}")
         client = await Client(
@@ -31,26 +27,109 @@ async def start_client(client_id, token):
             no_updates=True,
             in_memory=True
         ).start()
+
+        try:
+            client_dc = await client.storage.dc_id()
+            client_dc_map[client_id] = client_dc
+            LOGGER.info(f"Client {client_id} connected to DC {client_dc}")
+        except Exception as e:
+            LOGGER.warning(f"Could not get DC for Client {client_id}: {e}")
+            client_dc_map[client_id] = None
+
         work_loads[client_id] = 0
         return client_id, client
     except Exception as e:
         LOGGER.error(f"Failed to start Client - {client_id} Error: {e}", exc_info=True)
         return None
 
-async def initialize_clients():
+
+async def stop_client(client_id: int) -> None:
+    client = multi_clients.pop(client_id, None)
+    work_loads.pop(client_id, None)
+    client_dc_map.pop(client_id, None)
+    client_tokens.pop(client_id, None)
+
+    if client:
+        try:
+            await client.stop()
+            LOGGER.info(f"Stopped Bot Client {client_id}")
+        except Exception as e:
+            LOGGER.warning(f"Error stopping Client {client_id}: {e}")
+
+    # Drop any cached ByteStreamer tied to this client so stale FileId cache
+    # entries referencing a now-dead connection are never reused.
+    try:
+        from Backend.fastapi.routes.stream_routes import _streamer_by_client
+        _streamer_by_client.pop(client_id, None)
+    except Exception:
+        pass
+
+
+async def initialize_clients() -> None:
     multi_clients[0], work_loads[0] = StreamBot, 0
-    all_tokens = TokenParser.parse_from_env()
+
+    try:
+        main_dc = await StreamBot.storage.dc_id()
+        client_dc_map[0] = main_dc
+        LOGGER.info(f"Main StreamBot connected to DC {main_dc}")
+    except Exception as e:
+        LOGGER.warning(f"Could not get DC for StreamBot: {e}")
+        client_dc_map[0] = None
+
+    all_tokens = TokenParser.parse_from_settings()
     if not all_tokens:
         LOGGER.info("No additional Bot Clients found, Using default client")
         return
 
     tasks = [create_task(start_client(i, token)) for i, token in all_tokens.items()]
-    clients_results = await gather(*tasks)
-    clients = {result[0]: result[1] for result in clients_results if result is not None}
-    multi_clients.update(clients)
-    
+    results = await gather(*tasks)
+
+    started = {client_id: client for client_id, client in results if client}
+    multi_clients.update(started)
+    for client_id, token in all_tokens.items():
+        if client_id in started:
+            client_tokens[client_id] = token
+
     if len(multi_clients) != 1:
         LOGGER.info(f"Multi-Client Mode Enabled with {len(multi_clients)} clients")
+        LOGGER.info(f"DC Distribution: {client_dc_map}")
     else:
         LOGGER.info("No additional clients were initialized, using default client")
 
+
+async def reload_multi_token_clients() -> dict:
+    new_tokens = TokenParser.parse_from_settings()
+
+    old_ids = set(client_tokens.keys())
+    new_ids = set(new_tokens.keys())
+
+    to_stop = [
+        cid for cid in old_ids
+        if cid not in new_ids or client_tokens.get(cid) != new_tokens.get(cid)
+    ]
+    for cid in to_stop:
+        await stop_client(cid)
+
+    to_start = {
+        cid: tok for cid, tok in new_tokens.items()
+        if cid not in old_ids or client_tokens.get(cid) != tok
+    }
+
+    if to_start:
+        tasks = [create_task(start_client(cid, tok)) for cid, tok in to_start.items()]
+        results = await gather(*tasks)
+        started = {cid: client for cid, client in results if client}
+        multi_clients.update(started)
+        for cid, tok in to_start.items():
+            if cid in started:
+                client_tokens[cid] = tok
+
+    LOGGER.info(
+        f"Multi-token reload complete — {len(to_stop)} stopped, "
+        f"{len(to_start)} (re)started, {len(multi_clients)} total clients active."
+    )
+    return {
+        "stopped": len(to_stop),
+        "started": len(to_start),
+        "total_clients": len(multi_clients),
+    }
